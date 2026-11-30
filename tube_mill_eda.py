@@ -4,6 +4,7 @@ import argparse
 import base64
 import csv
 import html
+import json
 import re
 import sqlite3
 import warnings
@@ -11,7 +12,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time as datetime_time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypedDict
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -2134,6 +2135,467 @@ def create_factor_tables(
     plt.savefig(output_dir / "process_parameter_gap.png", dpi=150)
     plt.close()
 
+class TubeVariationSummary(TypedDict):
+    groups: pd.DataFrame
+    extremes: pd.DataFrame
+    reasons: pd.DataFrame
+    unclassified: pd.DataFrame
+    opportunities: pd.DataFrame
+    benchmarks: pd.DataFrame
+    downtime_coverage: pd.DataFrame
+    plot_groups: list[dict[str, object]]
+    status: str
+
+
+def summarize_tube_variations(
+    production_runs: pd.DataFrame,
+    downtime_df: Optional[pd.DataFrame],
+    quantity_unit: Optional[str],
+    downtime_duration_unit: Optional[str],
+    benchmark_min_run_minutes: float = 60,
+) -> TubeVariationSummary:
+    if not np.isfinite(benchmark_min_run_minutes) or benchmark_min_run_minutes <= 0:
+        raise ValueError("benchmark_min_run_minutes must be a positive finite number.")
+    result: TubeVariationSummary = {
+        "groups": pd.DataFrame(),
+        "extremes": pd.DataFrame(),
+        "reasons": pd.DataFrame(),
+        "unclassified": pd.DataFrame(),
+        "opportunities": pd.DataFrame(),
+        "benchmarks": pd.DataFrame(),
+        "downtime_coverage": pd.DataFrame(),
+        "plot_groups": [],
+        "status": "",
+    }
+    if quantity_unit is None:
+        result["status"] = (
+            "Tonne-based comparisons are unavailable. Confirm the production quantity unit "
+            "with --production-quantity-unit before generating this analysis."
+        )
+        return result
+
+    od_col = first_existing_column(production_runs, ["rolling_od", "od"])
+    thickness_col = first_existing_column(production_runs, ["rolling_thickness", "thickness"])
+    qty_col = first_existing_column(production_runs, ["pq_qty", "total_qty", "tm1_total_qty"])
+    machine_col = first_existing_column(production_runs, ["eq_code", "eq_name", "eq_id", "equipment_id"])
+    if od_col is None or thickness_col is None or qty_col is None or machine_col is None:
+        result["status"] = (
+            "Tube comparisons require production quantity, machine, outer diameter and wall thickness columns."
+        )
+        return result
+
+    runs = production_runs.reset_index(drop=True).copy()
+    runs["_row"] = np.arange(len(runs))
+    runs["_machine"] = runs[machine_col].astype("string").str.strip()
+    runs["_machine"] = runs["_machine"].mask(
+        runs["_machine"].str.lower().isin(["", "nan", "none", "<na>"])
+    )
+    runs["_od"] = pd.to_numeric(runs[od_col], errors="coerce")
+    runs["_thickness"] = pd.to_numeric(runs[thickness_col], errors="coerce")
+    for column in ("_od", "_thickness"):
+        runs[column] = runs[column].where(np.isfinite(runs[column]) & runs[column].gt(0))
+    runs["_tonnes"] = pd.to_numeric(runs[qty_col], errors="coerce")
+    if quantity_unit == "kg":
+        runs["_tonnes"] = runs["_tonnes"] / 1000
+    runs["_tonnes"] = runs["_tonnes"].where(np.isfinite(runs["_tonnes"]) & runs["_tonnes"].ge(0))
+    for source, target in (
+        ("run_hours", "_run_hours"),
+        ("net_run_hours", "_net_hours"),
+        ("actual_speed", "_speed"),
+        ("energy_kwh", "_energy"),
+        ("energy_match_rows", "_energy_matches"),
+    ):
+        runs[target] = pd.to_numeric(runs[source], errors="coerce") if source in runs else np.nan
+        runs[target] = runs[target].where(np.isfinite(runs[target]))
+    runs["_speed"] = runs["_speed"].where(runs["_speed"].ge(0))
+    runs["_run_hours"] = runs["_run_hours"].where(runs["_run_hours"].gt(0))
+    runs["_net_hours"] = runs["_net_hours"].where(runs["_net_hours"].gt(0))
+    runs["_rate"] = runs["_tonnes"] / runs["_run_hours"]
+    runs["_net_rate"] = runs["_tonnes"] / runs["_net_hours"]
+
+    start_col = first_existing_column(runs, ["prod_start_time", "begin_time", "start_time"])
+    end_col = first_existing_column(runs, ["prod_end_time", "end_time", "stop_time"])
+    runs["_start"] = pd.to_datetime(runs[start_col], errors="coerce") if start_col else pd.NaT
+    runs["_end"] = pd.to_datetime(runs[end_col], errors="coerce") if end_col else pd.NaT
+    runs["_valid_window"] = runs["_start"].notna() & runs["_end"].gt(runs["_start"])
+    runs["_overlap"] = False
+    valid_windows = runs.loc[runs["_valid_window"]].sort_values(["_start", "_end", "_row"])
+    previous_end = None
+    previous_row = None
+    for row_id, start, end in valid_windows[["_row", "_start", "_end"]].itertuples(index=False, name=None):
+        if previous_end is not None and start < previous_end:
+            runs.loc[runs["_row"].isin([row_id, previous_row]), "_overlap"] = True
+        if previous_end is None or end > previous_end:
+            previous_end, previous_row = end, row_id
+    runs["_energy"] = runs["_energy"].where(
+        runs["_energy"].ge(0) & runs["_energy_matches"].gt(0)
+        & runs["_valid_window"] & ~runs["_overlap"]
+    )
+    runs["_kwh_per_tonne"] = runs["_energy"] / runs["_tonnes"].where(runs["_tonnes"].gt(0))
+    id_col = first_existing_column(runs, ["product_ref_id", "transaction_id"])
+    runs["_run_id"] = (
+        runs[id_col].astype("string").str.strip().replace("", pd.NA)
+        if id_col else pd.Series(pd.NA, index=runs.index, dtype="string")
+    )
+    comparable = runs["_machine"].notna() & runs["_od"].notna() & runs["_thickness"].notna()
+    result["unclassified"] = runs.loc[~comparable, [
+        "_machine", "_od", "_thickness", "_run_id", "_start", "_tonnes"
+    ]].rename(columns={
+        "_machine": "machine", "_od": "od", "_thickness": "thickness",
+        "_run_id": "run_id", "_start": "start", "_tonnes": "tonnes",
+    })
+    result["status"] = (
+        f"Production field: {qty_col} ({quantity_unit}); {int(comparable.sum()):,} of {len(runs):,} "
+        f"runs have a machine and valid dimensions. {int((~comparable).sum()):,} runs with missing "
+        f"or invalid grouping fields are not compared. {int(runs['_overlap'].sum()):,} runs have "
+        f"overlapping time windows and are excluded from energy comparisons. "
+        f"{int(runs['_tonnes'].isna().sum()):,} runs lack valid nonnegative output; "
+        f"{int(runs['_run_hours'].isna().sum()):,} lack positive run hours; "
+        f"{int(runs['_net_hours'].isna().sum()):,} lack positive net hours; "
+        f"{int(runs['_kwh_per_tonne'].isna().sum()):,} lack usable energy per tonne."
+    )
+
+    reason_rows: list[dict[str, object]] = []
+    linked_events = pd.DataFrame()
+    event_count = 0
+    event_exclusions: list[dict[str, object]] = []
+    if downtime_df is not None and not downtime_df.empty:
+        event_count = len(downtime_df)
+        down_id_col = first_existing_column(downtime_df, ["product_ref_id", "transaction_id"])
+        down_start_col = first_existing_column(downtime_df, ["begin_time", "downtime_start_time", "start_time", "event_start_time"])
+        down_end_col = first_existing_column(downtime_df, ["end_time", "downtime_end_time", "stop_time", "event_end_time"])
+        duration_col = first_existing_column(downtime_df, ["duration"])
+        reason_col = first_existing_column(downtime_df, ["sub_loss_name", "main_loss_name", "reason", "downtime_reason"])
+        if id_col and down_id_col and down_start_col and down_end_col:
+            unique_runs = runs.loc[runs["_run_id"].notna() & runs["_valid_window"]].copy()
+            id_counts = runs["_run_id"].value_counts()
+            unique_runs = unique_runs.loc[unique_runs["_run_id"].map(id_counts).eq(1)]
+            events = downtime_df.reset_index(drop=True).copy()
+            events["_run_id"] = events[down_id_col].astype("string").str.strip().replace("", pd.NA)
+            events["_event_start"] = pd.to_datetime(events[down_start_col], errors="coerce")
+            events["_event_end"] = pd.to_datetime(events[down_end_col], errors="coerce")
+            events["_reason"] = events[reason_col].astype("string").fillna("Unspecified") if reason_col else "Unspecified"
+            events["_hours"] = (
+                duration_to_hours(events[duration_col], downtime_duration_unit)
+                if duration_col else np.nan
+            )
+            events["_hours"] = events["_hours"].where(np.isfinite(events["_hours"]) & events["_hours"].ge(0))
+            missing_id = events["_run_id"].isna()
+            duplicate_ids = id_counts[id_counts.gt(1)].index
+            ambiguous_id = events["_run_id"].isin(duplicate_ids)
+            unmatched_id = ~missing_id & ~ambiguous_id & ~events["_run_id"].isin(unique_runs["_run_id"])
+            for label, mask in (
+                ("Missing run ID", missing_id),
+                ("Duplicate production run ID", ambiguous_id),
+                ("Unmatched ID or invalid run window", unmatched_id),
+            ):
+                event_exclusions.append({"reason": label, "events": int(mask.sum())})
+            linked_events = events.merge(
+                unique_runs[["_run_id", "_row", "_machine", "_od", "_thickness", "_start", "_end"]],
+                on="_run_id",
+                how="inner",
+            )
+            contained = (
+                linked_events["_event_start"].ge(linked_events["_start"])
+                & linked_events["_event_end"].gt(linked_events["_event_start"])
+                & linked_events["_event_end"].le(linked_events["_end"])
+            )
+            event_exclusions.append({"reason": "Invalid or out-of-run event interval", "events": int((~contained).sum())})
+            linked_events = linked_events.loc[contained].copy()
+            common_machine_col = next(
+                (col for col in ["eq_code", "eq_name", "eq_id", "equipment_id"]
+                 if col in downtime_df.columns and col in runs.columns),
+                None,
+            )
+            if common_machine_col:
+                machine_by_row = runs.set_index("_row")[common_machine_col].astype("string").str.strip()
+                event_machine = linked_events[common_machine_col].astype("string").str.strip()
+                run_machine = linked_events["_row"].map(machine_by_row)
+                matching_machine = (
+                    event_machine.isna() | event_machine.eq("") | event_machine.eq(run_machine)
+                ).fillna(False)
+                event_exclusions.append({"reason": "Conflicting machine", "events": int((~matching_machine).sum())})
+                linked_events = linked_events.loc[matching_machine].copy()
+            linked_events["_event_overlap"] = False
+            for _, run_events in linked_events.groupby("_row"):
+                max_end = None
+                max_index = None
+                for index, row in run_events.sort_values(["_event_start", "_event_end"]).iterrows():
+                    if max_end is not None and row["_event_start"] < max_end:
+                        linked_events.loc[[index, max_index], "_event_overlap"] = True
+                    if max_end is None or row["_event_end"] > max_end:
+                        max_end, max_index = row["_event_end"], index
+            event_exclusions.append({"reason": "Overlapping event intervals", "events": int(linked_events["_event_overlap"].sum())})
+            linked_events = linked_events.loc[~linked_events["_event_overlap"]].copy()
+            valid_reason_events = linked_events.loc[
+                linked_events["_machine"].notna()
+                & linked_events["_od"].notna() & linked_events["_thickness"].notna()
+            ]
+            for key, events_group in valid_reason_events.groupby(
+                ["_machine", "_od", "_thickness", "_reason"], dropna=False, sort=True
+            ):
+                reason_rows.append({
+                    "machine": key[0], "od": key[1], "thickness": key[2], "reason": key[3],
+                    "event_class": classify_downtime_event(key[3])[0],
+                    "events": len(events_group),
+                    "duration_coverage": int(events_group["_hours"].notna().sum()),
+                    "downtime_hours": events_group["_hours"].sum(min_count=1),
+                })
+        else:
+            event_exclusions.append({"reason": "Required run ID or event timestamp columns missing", "events": event_count})
+    if event_count:
+        event_exclusions.append({"reason": "Linked events", "events": len(linked_events)})
+        if not linked_events.empty:
+            event_exclusions.append({
+                "reason": "Linked events without usable duration (subset of linked)",
+                "events": int(linked_events["_hours"].isna().sum()),
+            })
+        result["downtime_coverage"] = pd.DataFrame(event_exclusions)
+    result["status"] += (
+        f" {len(linked_events):,} of {event_count:,} downtime events have an unambiguous run ID, "
+        "valid contained timestamps and no overlapping event within that run; others are not allocated. "
+        "An absence of linked events does not prove zero downtime."
+    )
+    if reason_rows:
+        result["reasons"] = pd.DataFrame(reason_rows).sort_values(
+            ["machine", "od", "thickness", "downtime_hours", "events", "reason"],
+            ascending=[True, True, True, False, False, True], na_position="last",
+        )
+    if not linked_events.empty:
+        event_summary = linked_events.groupby("_row").agg(
+            _event_count=("_row", "size"),
+            _event_duration_count=("_hours", "count"),
+            _downtime_hours=("_hours", lambda values: values.sum(min_count=1)),
+        )
+        runs = runs.join(event_summary, on="_row")
+    else:
+        runs["_event_count"] = np.nan
+        runs["_event_duration_count"] = np.nan
+        runs["_downtime_hours"] = np.nan
+
+    group_rows: list[dict[str, object]] = []
+    extreme_rows: list[dict[str, object]] = []
+    opportunities: list[dict[str, object]] = []
+    benchmarks: list[dict[str, object]] = []
+    plot_groups: list[dict[str, object]] = []
+    top_unplanned: dict[tuple[object, object, object], dict[str, object]] = {}
+    if not result["reasons"].empty:
+        unplanned = result["reasons"].loc[
+            result["reasons"]["event_class"].eq("unplanned_stoppage")
+            & result["reasons"]["downtime_hours"].notna()
+        ]
+        for reason in unplanned.to_dict("records"):
+            reason_key = (reason["machine"], reason["od"], reason["thickness"])
+            if reason_key not in top_unplanned:
+                top_unplanned[reason_key] = reason
+    for key, group in runs.loc[comparable].groupby(["_machine", "_od", "_thickness"], sort=True):
+        record: dict[str, object] = {
+            "machine": key[0], "od": key[1], "thickness": key[2], "runs": len(group),
+            "quantity_runs": int(group["_tonnes"].notna().sum()),
+            "rate_runs": int(group["_rate"].notna().sum()),
+            "net_rate_runs": int(group["_net_rate"].notna().sum()),
+            "energy_runs": int(group["_kwh_per_tonne"].notna().sum()),
+            "speed_runs": int(group["_speed"].notna().sum()),
+            "linked_events": int(group["_event_count"].sum()),
+            "linked_duration_events": int(group["_event_duration_count"].sum()),
+            "downtime_hours": group["_downtime_hours"].sum(min_count=1),
+        }
+        for column, prefix in (
+            ("_tonnes", "tonnes"), ("_rate", "rate"), ("_net_rate", "net_rate"),
+            ("_kwh_per_tonne", "energy_intensity"), ("_speed", "speed"),
+        ):
+            values = group[column].dropna()
+            record[f"{prefix}_low"] = values.min() if not values.empty else np.nan
+            record[f"{prefix}_median"] = values.median() if not values.empty else np.nan
+            record[f"{prefix}_high"] = values.max() if not values.empty else np.nan
+        record["energy_intensity_mean"] = group["_kwh_per_tonne"].mean()
+        record["speed_mean"] = group["_speed"].mean()
+        group_rows.append(record)
+        elapsed_hours = (group["_end"] - group["_start"]).dt.total_seconds() / 3600
+        eligible = group.loc[
+            group["_valid_window"] & ~group["_overlap"]
+            & group["_run_hours"].ge(benchmark_min_run_minutes / 60)
+            & group["_run_hours"].le(elapsed_hours + 1 / 60)
+            & group["_tonnes"].gt(0) & group["_energy"].gt(0)
+            & group["_energy_matches"].ge(2) & np.isfinite(group["_rate"])
+            & np.isfinite(group["_kwh_per_tonne"])
+        ].copy()
+        benchmark: dict[str, object] = {
+            "machine": key[0], "od": key[1], "thickness": key[2],
+            "runs": len(group), "eligible_runs": len(eligible),
+            "status": "Insufficient eligible runs (minimum 5).",
+        }
+        top_reason = top_unplanned.get(key)
+        if top_reason:
+            benchmark.update({
+                "top_unplanned_reason": top_reason["reason"],
+                "top_unplanned_hours": top_reason["downtime_hours"],
+                "top_unplanned_events": top_reason["events"],
+                "top_unplanned_duration_events": top_reason["duration_coverage"],
+            })
+        reference_row = None
+        if len(eligible) >= 5:
+            rate_threshold = eligible["_rate"].quantile(0.75)
+            energy_threshold = eligible["_kwh_per_tonne"].median()
+            candidates = eligible.loc[
+                eligible["_rate"].ge(rate_threshold)
+                & eligible["_kwh_per_tonne"].le(energy_threshold)
+            ].sort_values(["_rate", "_kwh_per_tonne", "_start", "_row"], kind="mergesort")
+            if candidates.empty:
+                benchmark["status"] = "No run meets both the high-rate and lower-energy criteria."
+            else:
+                reference = candidates.iloc[0]
+                reference_row = reference["_row"]
+                benchmark.update({
+                    "status": "Historical reference; engineering validation required.",
+                    "reference_run": reference["_run_id"],
+                    "reference_start": reference["_start"],
+                    "reference_rate": reference["_rate"],
+                    "reference_energy": reference["_kwh_per_tonne"],
+                    "reference_speed": reference["_speed"],
+                    "reference_downtime": reference["_downtime_hours"],
+                    "baseline_rate": eligible["_tonnes"].sum() / eligible["_run_hours"].sum(),
+                    "baseline_energy": eligible["_energy"].sum() / eligible["_tonnes"].sum(),
+                    "historical_extra_tonnes": (
+                        (reference["_rate"] * eligible["_run_hours"] - eligible["_tonnes"])
+                        .clip(lower=0).sum()
+                    ),
+                    "historical_energy_gap_kwh": (
+                        (eligible["_energy"] - reference["_kwh_per_tonne"] * eligible["_tonnes"])
+                        .clip(lower=0).sum()
+                    ),
+                })
+        benchmarks.append(benchmark)
+        if not eligible.empty:
+            points = []
+            for row in eligible[["_row", "_run_id", "_rate", "_kwh_per_tonne"]].itertuples(index=False, name=None):
+                points.append({
+                    "run": str(row[1]) if pd.notna(row[1]) else "Unavailable",
+                    "rate": float(row[2]),
+                    "energy": float(row[3]),
+                    "reference": bool(reference_row is not None and row[0] == reference_row),
+                })
+            plot_groups.append({
+                "label": f"Machine {key[0]} · OD {key[1]} · thickness {key[2]}",
+                "points": points,
+            })
+        valid_rates = group.loc[
+            group["_valid_window"] & ~group["_overlap"]
+            & group["_run_hours"].ge(benchmark_min_run_minutes / 60)
+            & group["_run_hours"].le(elapsed_hours + 1 / 60),
+            "_rate",
+        ].dropna()
+        if len(valid_rates) >= 2 and valid_rates.max() > valid_rates.min():
+            opportunities.append({
+                "machine": key[0], "od": key[1], "thickness": key[2],
+                "opportunity": (
+                    f"Run rates ranged from {valid_rates.min():,.2f} to {valid_rates.max():,.2f} t/h. "
+                    "Compare the high- and low-rate runs' speed and linked downtime; validate energy "
+                    "and quality before changing operating conditions."
+                ),
+            })
+        for column, label in (("_tonnes", "Total production"), ("_rate", "Production rate")):
+            valid = group.loc[group[column].notna()].sort_values(
+                [column, "_start", "_run_id", "_row"], na_position="last", kind="mergesort"
+            )
+            if valid.empty:
+                continue
+            for selection, selected in (("Lowest", valid.iloc[0]), ("Highest", valid.iloc[-1])):
+                extreme_rows.append({
+                    "machine": key[0], "od": key[1], "thickness": key[2],
+                    "measure": label, "selection": selection,
+                    "run_id": selected["_run_id"], "start": selected["_start"],
+                    "tonnes": selected["_tonnes"], "run_hours": selected["_run_hours"],
+                    "rate": selected["_rate"], "net_hours": selected["_net_hours"],
+                    "net_rate": selected["_net_rate"], "speed": selected["_speed"],
+                    "energy": selected["_energy"], "energy_intensity": selected["_kwh_per_tonne"],
+                    "linked_events": selected["_event_count"], "downtime_hours": selected["_downtime_hours"],
+                })
+    result["groups"] = pd.DataFrame(group_rows)
+    result["extremes"] = pd.DataFrame(extreme_rows)
+    result["opportunities"] = pd.DataFrame(opportunities)
+    result["benchmarks"] = pd.DataFrame(benchmarks)
+    result["plot_groups"] = plot_groups
+    return result
+
+
+def variation_business_summary(variation: TubeVariationSummary) -> str:
+    benchmarks = variation["benchmarks"]
+    reasons = variation["reasons"]
+    production_text = (
+        "No qualifying joint production and energy reference is available. "
+        "Check quantity units, run duration and energy coverage before drawing conclusions."
+    )
+    energy_text = (
+        "Energy improvement cannot be assessed from a joint reference yet. "
+        "Confirm meter coverage and collect comparable runs."
+    )
+    downtime_text = (
+        "No linked unplanned downtime with recorded duration is available to prioritize. "
+        "Review event linkage and duration coverage."
+    )
+    if not benchmarks.empty and "historical_extra_tonnes" in benchmarks.columns:
+        candidates = benchmarks.loc[
+            pd.to_numeric(benchmarks["historical_extra_tonnes"], errors="coerce").notna()
+            & pd.to_numeric(benchmarks["reference_rate"], errors="coerce").notna()
+            & pd.to_numeric(benchmarks["reference_energy"], errors="coerce").notna()
+        ].sort_values(
+            ["historical_extra_tonnes", "machine", "od", "thickness"],
+            ascending=[False, True, True, True], kind="mergesort",
+        )
+        if not candidates.empty:
+            row = candidates.iloc[0]
+            group = (
+                f"machine {html.escape(str(row['machine']))}, OD {html.escape(str(row['od']))}, "
+                f"wall thickness {html.escape(str(row['thickness']))}"
+            )
+            run = "unavailable" if pd.isna(row["reference_run"]) else html.escape(str(row["reference_run"]))
+            production_text = (
+                f"For {group}, the historical reference run ({run}) achieved "
+                f"{row['reference_rate']:,.2f} t/h versus {row['baseline_rate']:,.2f} t/h "
+                f"weighted across {int(row['eligible_runs']):,} eligible runs. "
+                f"Its historical output gap is {row['historical_extra_tonnes']:,.2f} tonnes; "
+                "compare this run's conditions and downtime with other comparable runs."
+            )
+            energy_text = (
+                f"For the same variation, the reference used {row['reference_energy']:,.2f} "
+                f"kWh/t versus {row['baseline_energy']:,.2f} kWh/t historically. "
+                f"The separate historical energy gap is {row['historical_energy_gap_kwh']:,.2f} kWh. "
+                "Confirm meter mapping and test changes with engineering."
+            )
+    if not reasons.empty:
+        candidates = reasons.loc[
+            reasons["event_class"].eq("unplanned_stoppage")
+            & pd.to_numeric(reasons["downtime_hours"], errors="coerce").gt(0)
+        ].sort_values(
+            ["downtime_hours", "machine", "od", "thickness", "reason"],
+            ascending=[False, True, True, True, True], kind="mergesort",
+        )
+        if not candidates.empty:
+            row = candidates.iloc[0]
+            downtime_text = (
+                f"An investigation priority is {html.escape(str(row['reason']))} on "
+                f"machine {html.escape(str(row['machine']))}, OD {html.escape(str(row['od']))}, "
+                f"wall thickness {html.escape(str(row['thickness']))}: "
+                f"{row['downtime_hours']:,.2f} recorded hours across "
+                f"{int(row['events']):,} linked events "
+                f"({int(row['duration_coverage']):,} with duration). "
+                "Investigate the cause and verify any improvement; unlinked or missing events "
+                "may change this priority."
+            )
+    return (
+        "<div class='trend-summary'><strong>Production, energy and downtime: business summary</strong>"
+        f"<p><b>Efficient runs and production:</b> {production_text}</p>"
+        f"<p><b>Energy:</b> {energy_text}</p>"
+        f"<p><b>Downtime:</b> {downtime_text}</p>"
+        "<p><b>Important:</b> The example is the eligible variation with the largest historical output "
+        "gap, not necessarily the best overall opportunity. A reference is a historical observation, "
+        "not a validated operating setting. Output and energy gaps are separate what-if comparisons, "
+        "not guaranteed or additive savings. Energy is time-associated and may include other meters; "
+        "quality and causation are unverified. Validate in a controlled trial.</p></div>"
+    )
+
+
 def create_html_report(
     production_runs: pd.DataFrame,
     machine_summary: pd.DataFrame,
@@ -2145,6 +2607,8 @@ def create_html_report(
     daily_summary: Optional[pd.DataFrame] = None,
     process_df: Optional[pd.DataFrame] = None,
     stage_trend_stats: Optional[pd.DataFrame] = None,
+    production_quantity_unit: Optional[str] = None,
+    benchmark_min_run_minutes: float = 60,
 ) -> Path:
     if daily_summary is None:
         daily_summary = create_daily_summary(
@@ -2210,6 +2674,120 @@ def create_html_report(
             f"<figcaption>{html.escape(title)}</figcaption>"
             "</figure>"
         )
+
+    variation = summarize_tube_variations(
+        production_runs, downtime_df, production_quantity_unit, downtime_duration_unit,
+        benchmark_min_run_minutes,
+    )
+    objectives_summary_html = variation_business_summary(variation)
+    plot_json = (
+        json.dumps(variation["plot_groups"], ensure_ascii=True, allow_nan=False)
+        .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    )
+    variation_plot_html = (
+        "<div class='variation-plot'>"
+        "<label for='variation-plot-select'>Tube variation</label>"
+        "<select id='variation-plot-select'></select>"
+        "<p id='variation-plot-note' class='muted' aria-live='polite'></p>"
+        "<svg id='variation-plot-svg' viewBox='0 0 760 420' role='img' "
+        "aria-label='Production rate versus time-associated energy intensity'></svg>"
+        "<p class='muted'>Teal: eligible run. Orange: historical benchmark run, when available. "
+        "Hover or focus a point for its run and values.</p>"
+        "</div>"
+        if variation["plot_groups"] else
+        "<p class='empty'>No eligible production and energy runs are available for this plot.</p>"
+    )
+    variation_groups = variation["groups"]
+    variation_extremes = variation["extremes"]
+    variation_reasons = variation["reasons"]
+    variation_unclassified = variation["unclassified"]
+    variation_opportunities = variation["opportunities"]
+    variation_benchmarks = variation["benchmarks"]
+    variation_downtime_coverage = variation["downtime_coverage"]
+    variation_labels = {
+        "machine": "Machine", "od": "Outer diameter", "thickness": "Wall thickness",
+        "runs": "Runs", "quantity_runs": "Output runs", "rate_runs": "Rate runs",
+        "net_rate_runs": "Net-rate runs", "energy_runs": "Energy runs",
+        "speed_runs": "Speed runs", "tonnes_low": "Lowest (t)", "tonnes_median": "Median (t)",
+        "tonnes_high": "Highest (t)", "rate_low": "Lowest (t/h)", "rate_median": "Median (t/h)",
+        "rate_high": "Highest (t/h)", "net_rate_low": "Lowest net (t/h)",
+        "net_rate_median": "Median net (t/h)", "net_rate_high": "Highest net (t/h)",
+        "energy_intensity_low": "Lowest (kWh/t)", "energy_intensity_median": "Median (kWh/t)",
+        "energy_intensity_high": "Highest (kWh/t)", "energy_intensity_mean": "Mean (kWh/t)",
+        "speed_low": "Lowest speed (m/min)", "speed_median": "Median speed (m/min)",
+        "speed_high": "Highest speed (m/min)", "speed_mean": "Mean speed (m/min)",
+        "measure": "Ranked by", "selection": "Run", "run_id": "Run ID", "start": "Run start",
+        "tonnes": "Output (t)", "run_hours": "Run hours", "rate": "Output rate (t/h)",
+        "net_hours": "Net hours", "net_rate": "Net rate (t/h)", "speed": "Speed (m/min)",
+        "energy": "Associated energy (kWh)", "energy_intensity": "Energy (kWh/t)",
+        "linked_events": "Linked events", "linked_duration_events": "Events with duration",
+        "downtime_hours": "Recorded downtime (h)", "reason": "Downtime reason",
+        "event_class": "Classification",
+        "opportunity": "Suggested investigation",
+        "events": "Linked events", "duration_coverage": "Events with duration",
+        "eligible_runs": "Eligible runs", "status": "Benchmark status",
+        "reference_run": "Reference run ID", "reference_start": "Reference start",
+        "reference_rate": "Reference output rate (t/h)",
+        "reference_energy": "Reference energy (kWh/t)", "reference_speed": "Reference speed (m/min)",
+        "reference_downtime": "Reference linked downtime (h)",
+        "baseline_rate": "Historical weighted output rate (t/h)",
+        "baseline_energy": "Historical weighted energy (kWh/t)",
+        "historical_extra_tonnes": "Historical output gap (t)",
+        "historical_energy_gap_kwh": "Historical energy gap (kWh)",
+        "top_unplanned_reason": "Largest linked unplanned reason",
+        "top_unplanned_hours": "Recorded reason hours",
+        "top_unplanned_events": "Linked reason events",
+        "top_unplanned_duration_events": "Reason events with duration",
+    }
+    group_key = ["machine", "od", "thickness", "runs"]
+    production_comparison_html = table_html(
+        variation_groups,
+        group_key + ["quantity_runs", "tonnes_low", "tonnes_median", "tonnes_high",
+                     "rate_runs", "rate_low", "rate_median", "rate_high",
+                     "net_rate_runs", "net_rate_low", "net_rate_median", "net_rate_high",
+                     "linked_events", "linked_duration_events", "downtime_hours"],
+        labels=variation_labels,
+    )
+    intensity_comparison_html = table_html(
+        variation_groups,
+        group_key + ["energy_runs", "energy_intensity_low", "energy_intensity_median",
+                     "energy_intensity_high", "energy_intensity_mean", "speed_runs",
+                     "speed_low", "speed_median", "speed_high", "speed_mean"],
+        labels=variation_labels,
+    )
+    variation_extremes_html = table_html(
+        variation_extremes,
+        ["machine", "od", "thickness", "measure", "selection", "run_id", "start",
+         "tonnes", "run_hours", "rate", "net_hours", "net_rate", "speed", "energy",
+         "energy_intensity", "linked_events", "downtime_hours"],
+        labels=variation_labels,
+    )
+    variation_reasons_html = table_html(
+        variation_reasons,
+        ["machine", "od", "thickness", "reason", "event_class", "events", "duration_coverage", "downtime_hours"],
+        labels=variation_labels,
+    )
+    variation_unclassified_html = table_html(
+        variation_unclassified, ["machine", "od", "thickness", "run_id", "start", "tonnes"],
+        labels=variation_labels,
+    )
+    variation_opportunities_html = table_html(
+        variation_opportunities, ["machine", "od", "thickness", "opportunity"],
+        labels=variation_labels,
+    )
+    benchmark_html = table_html(
+        variation_benchmarks,
+        ["machine", "od", "thickness", "runs", "eligible_runs", "status", "reference_run",
+         "reference_start", "reference_rate", "reference_energy", "reference_speed",
+         "reference_downtime", "baseline_rate", "baseline_energy",
+         "historical_extra_tonnes", "historical_energy_gap_kwh", "top_unplanned_reason",
+         "top_unplanned_hours", "top_unplanned_events", "top_unplanned_duration_events"],
+        labels=variation_labels,
+    )
+    coverage_html = table_html(
+        variation_downtime_coverage, ["reason", "events"],
+        labels={"reason": "Downtime linkage status", "events": "Events"},
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     scoreable = machine_summary.dropna(subset=["efficiency_score"])
@@ -3280,6 +3858,7 @@ def create_html_report(
             },
         )
     else:
+        business_cards_html = "<p class='empty'>No business-level candidate is available.</p>"
         pattern_table_html = (
             "<p class='empty'>No stoppage/process pattern is available. "
             "Supply downtime start timestamps and process readings with timestamps and tag values.</p>"
@@ -3390,6 +3969,10 @@ def create_html_report(
     .trend-summary {{ margin: 12px 0 16px; padding: 16px 18px; border: 1px solid #b8e4de; border-left: 4px solid #0f766e; border-radius: 9px; background: #f0faf8; color: #334e5c; line-height: 1.55; }}
     .trend-summary > strong {{ color: #0f766e; font-size: 1rem; }}
     .trend-summary p {{ margin: 8px 0 0; }}
+    .variation-plot {{ padding: 18px; border: 1px solid #dbe5ed; border-radius: 12px; background: #f8fbfd; }}
+    .variation-plot label {{ display: block; font-weight: 700; color: #102b46; margin-bottom: 6px; }}
+    .variation-plot select {{ max-width: 100%; padding: 8px; border: 1px solid #b9c9d8; border-radius: 6px; background: #fff; font: inherit; }}
+    .variation-plot svg {{ display: block; width: 100%; height: auto; background: #fff; border-radius: 8px; }}
     .subtabs {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; padding-bottom: 12px; border-bottom: 1px solid #e5ebf2; }}
     .subtab-button {{ border: 1px solid #dbe4ec; background: #fff; color: #40566b; border-radius: 8px; padding: 8px 12px; cursor: pointer; font: inherit; font-size: .84rem; }}
     .subtab-button.active {{ background: #102b46; border-color: #102b46; color: #fff; }}
@@ -3594,6 +4177,7 @@ def create_html_report(
     </section>
     <section>
       <h2>Business summary</h2>
+      {objectives_summary_html}
       {business_summary_html}
     </section>
     <section>
@@ -3694,6 +4278,40 @@ def create_html_report(
         Treat findings as investigation leads, not causal conclusions or operating instructions.
       </div>
     </section>
+    <section>
+      <h2>Production by tube variation</h2>
+      {objectives_summary_html}
+      <p class="muted">{html.escape(str(variation["status"]))}</p>
+      <div class="status-banner"><strong>Business takeaway:</strong><span>Compare high- and low-rate runs of the same machine and tube dimensions. Investigate differences in speed, energy and recorded downtime before considering an operating change. The highest output is not necessarily the most energy-efficient run; these comparisons do not prove cause or prescribe safe settings.</span></div>
+      <h3>Joint production and energy benchmarks</h3>
+      <p class="muted">Each eligible run must have a valid, non-overlapping time window, at least {benchmark_min_run_minutes:g} minutes of run time no longer than its elapsed window plus one minute, positive output and time-associated energy, and at least two matching EMS timestamp rows. This count does not prove complete meter coverage. A group needs at least five eligible runs. The reference is an actual run at or above the 75th-percentile rate and at or below median energy intensity; the lowest qualifying rate is chosen to avoid taking the most extreme peak. If none qualifies, no combined reference is shown.</p>
+      <p class="muted">The weighted historical rate is total output divided by total run hours; weighted energy intensity is total associated kWh divided by total output, over the same eligible runs. Historical output gap is the sum of positive differences between reference-rate output and actual output at each eligible run's duration. Historical energy gap is the sum of positive differences between actual energy and reference-intensity energy for each eligible run's actual output. They are separate retrospective what-if comparisons, not additive, simultaneous, achievable or predicted savings. The largest linked unplanned reason covers all runs in the variation, not only eligible benchmark runs; missing duration or unlinked events may change the ranking. Energy is time-associated and may include other meters; zero values and incomplete/reset counters require investigation. Production quality, grade and operating constraints are not validated by these calculations. Review the reference run and its conditions with engineering; use a controlled pilot and meter mapping before claiming benefits or changing settings.</p>
+      <div class="table-wrap">{benchmark_html}</div>
+      <h3>Production versus energy by tube variation</h3>
+      <p class="muted">Each point is an eligible run from one selected machine and tube variation. Higher production and lower energy lie toward the bottom right. Energy is time-associated and may not be machine-specific; the reference is an investigation lead, not a validated setting.</p>
+      {variation_plot_html}
+      <h3>Where to investigate</h3>
+      <p class="muted">Shown only for groups with at least two valid, different production rates that meet the benchmark time-window and minimum-duration checks; energy is not required for this view. These are investigation leads, not validated settings or savings forecasts.</p>
+      <div class="table-wrap">{variation_opportunities_html}</div>
+      <h3>Production high, median and low</h3>
+      <p class="muted">Each row compares runs with the same machine, outer diameter and wall thickness. Output rate is tonnes divided by run hours (elapsed time is used only when run hours are unavailable); net rate uses net operating hours. High and low are individual run extremes, not averages, and can include very short runs. One-run groups cannot establish a comparison.</p>
+      <div class="table-wrap">{production_comparison_html}</div>
+      <h3>Energy and line-speed comparison</h3>
+      <p class="muted">Low, median, high and mean are per-run statistics; energy is kWh per tonne and line speed is m/min, not speed per tonne. Counts show how many runs contribute. EMS energy is associated by time and may include multiple meters, not necessarily this machine. Overlapping run windows are excluded; meter resets or incomplete readings may make estimates unreliable.</p>
+      <div class="table-wrap">{intensity_comparison_html}</div>
+      <h3>Highest and lowest production runs</h3>
+      <p class="muted">Runs are selected separately by total tonnes and by tonnes per run hour. Ties use run start, run ID and source row order. Missing energy, speed or downtime is shown as N/A.</p>
+      <div class="table-wrap">{variation_extremes_html}</div>
+      <h3>Linked downtime opportunities</h3>
+      <p class="muted">Events are attributed only to a unique run ID with an event interval fully inside that run; overlapping events in a run are excluded. Recorded hours may be incomplete. Compare reason counts and covered hours with run performance, and investigate recurring reasons; a missing link does not mean no downtime.</p>
+      <div class="table-wrap">{variation_reasons_html}</div>
+      <h3>Downtime linkage coverage</h3>
+      <p class="muted">Review these exclusions before drawing conclusions. Linked events with missing duration are a subset, not an additional exclusion. Missing linkage does not imply zero downtime.</p>
+      <div class="table-wrap">{coverage_html}</div>
+      <h3>Runs missing a comparable tube variation</h3>
+      <p class="muted">These runs are listed separately, not ranked against other products.</p>
+      <div class="table-wrap">{variation_unclassified_html}</div>
+    </section>
       </main>
     </div>
   </div>
@@ -3703,6 +4321,70 @@ def create_html_report(
       const nav = document.getElementById("sideNav");
       const sidebar = document.getElementById("sidebar");
       const menuToggle = document.getElementById("menuToggle");
+      const variationPlotData = {plot_json};
+      const variationSelect = document.getElementById("variation-plot-select");
+      const variationSvg = document.getElementById("variation-plot-svg");
+      const variationNote = document.getElementById("variation-plot-note");
+      if (variationSelect && variationSvg && variationNote) {{
+        const svgNs = "http://www.w3.org/2000/svg";
+        const svgElement = (name, attributes, text) => {{
+          const element = document.createElementNS(svgNs, name);
+          Object.entries(attributes).forEach(([key, value]) => element.setAttribute(key, String(value)));
+          if (text !== undefined) element.textContent = text;
+          return element;
+        }};
+        variationPlotData.forEach((group, index) => {{
+          const option = document.createElement("option");
+          option.value = String(index);
+          option.textContent = group.label;
+          variationSelect.appendChild(option);
+        }});
+        function drawVariationPlot() {{
+          const group = variationPlotData[Number(variationSelect.value)];
+          if (!group || !group.points.length) return;
+          variationSvg.replaceChildren();
+          const left = 90, right = 730, top = 25, bottom = 350;
+          const values = group.points;
+          const extent = key => {{
+            const min = values.reduce((value, point) => Math.min(value, point[key]), Infinity);
+            const max = values.reduce((value, point) => Math.max(value, point[key]), -Infinity);
+            const padding = max === min ? Math.max(Math.abs(min) * 0.1, 0.1) : (max - min) * 0.08;
+            return [Math.max(0, min - padding), max + padding];
+          }};
+          const [xMin, xMax] = extent("rate");
+          const [yMin, yMax] = extent("energy");
+          const x = value => left + (value - xMin) / (xMax - xMin) * (right - left);
+          const y = value => bottom - (value - yMin) / (yMax - yMin) * (bottom - top);
+          const number = new Intl.NumberFormat(undefined, {{ maximumSignificantDigits: 4 }});
+          for (let i = 0; i <= 4; i++) {{
+            const xValue = xMin + (xMax - xMin) * i / 4;
+            const yValue = yMin + (yMax - yMin) * i / 4;
+            variationSvg.appendChild(svgElement("line", {{x1: x(xValue), x2: x(xValue), y1: top, y2: bottom, stroke: "#e5edf3"}}));
+            variationSvg.appendChild(svgElement("line", {{x1: left, x2: right, y1: y(yValue), y2: y(yValue), stroke: "#e5edf3"}}));
+            variationSvg.appendChild(svgElement("text", {{x: x(xValue), y: bottom + 21, "text-anchor": "middle", fill: "#526779", "font-size": 12}}, number.format(xValue)));
+            variationSvg.appendChild(svgElement("text", {{x: left - 10, y: y(yValue) + 4, "text-anchor": "end", fill: "#526779", "font-size": 12}}, number.format(yValue)));
+          }}
+          variationSvg.appendChild(svgElement("line", {{x1: left, x2: right, y1: bottom, y2: bottom, stroke: "#61798e"}}));
+          variationSvg.appendChild(svgElement("line", {{x1: left, x2: left, y1: top, y2: bottom, stroke: "#61798e"}}));
+          variationSvg.appendChild(svgElement("text", {{x: (left + right) / 2, y: 405, "text-anchor": "middle", fill: "#102b46", "font-size": 14}}, "Production rate (tonnes/hour)"));
+          variationSvg.appendChild(svgElement("text", {{x: 18, y: (top + bottom) / 2, transform: `rotate(-90 18 ${{(top + bottom) / 2}})`, "text-anchor": "middle", fill: "#102b46", "font-size": 14}}, "Time-associated energy (kWh/tonne)"));
+          const hasReference = values.some(point => point.reference);
+          const summary = `${{group.label}} · ${{values.length}} eligible run(s) · ${{hasReference ? "Historical benchmark highlighted" : "No qualifying historical benchmark"}}.`;
+          values.slice().sort((a, b) => Number(a.reference) - Number(b.reference)).forEach(point => {{
+            const description = `Run ${{point.run}}: ${{number.format(point.rate)}} tonnes/hour, ${{number.format(point.energy)}} kWh/tonne${{point.reference ? " (historical benchmark)" : ""}}`;
+            const circle = svgElement("circle", {{cx: x(point.rate), cy: y(point.energy), r: point.reference ? 8 : 5, fill: point.reference ? "#f59e0b" : "#0f766e", opacity: point.reference ? 1 : 0.72, stroke: point.reference ? "#92400e" : "#fff", "stroke-width": point.reference ? 2 : 1, tabindex: 0, "aria-label": description}});
+            circle.appendChild(svgElement("title", {{}}, description));
+            circle.addEventListener("focus", () => {{ variationNote.textContent = description; }});
+            circle.addEventListener("blur", () => {{ variationNote.textContent = summary; }});
+            circle.addEventListener("mouseenter", () => {{ variationNote.textContent = description; }});
+            circle.addEventListener("mouseleave", () => {{ variationNote.textContent = summary; }});
+            variationSvg.appendChild(circle);
+          }});
+          variationNote.textContent = summary;
+        }}
+        variationSelect.addEventListener("change", drawVariationPlot);
+        drawVariationPlot();
+      }}
 
       document.querySelectorAll("[data-subtabs]").forEach(tabGroup => {{
         tabGroup.addEventListener("click", event => {{
@@ -3873,6 +4555,18 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--output-dir", default="eda_outputs", help="Directory where outputs are written.")
     parser.add_argument(
+        "--production-quantity-unit",
+        choices=["tonnes", "kg"],
+        default=None,
+        help="Confirmed unit of production quantity for tube-variation tonne-based comparisons.",
+    )
+    parser.add_argument(
+        "--benchmark-min-run-minutes",
+        type=float,
+        default=60,
+        help="Minimum run duration in minutes for production/energy benchmarks (default: 60).",
+    )
+    parser.add_argument(
         "--production-duration-unit",
         choices=["seconds", "minutes", "hours", "days"],
         default=None,
@@ -3890,7 +4584,10 @@ def parse_args() -> argparse.Namespace:
             "Leave unset if downtime durations are formatted time strings."
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not np.isfinite(args.benchmark_min_run_minutes) or args.benchmark_min_run_minutes <= 0:
+        parser.error("--benchmark-min-run-minutes must be a positive finite number.")
+    return args
 
 
 def maybe_load_dataset(
@@ -3995,6 +4692,8 @@ def main() -> None:
         daily_summary=daily_summary,
         process_df=process_df if not process_df.empty else None,
         stage_trend_stats=pattern_result.get("stage_trend_stats"),
+        production_quantity_unit=args.production_quantity_unit,
+        benchmark_min_run_minutes=args.benchmark_min_run_minutes,
     )
 
     print("\nEDA complete.")
